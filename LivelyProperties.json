@@ -1,0 +1,42 @@
+{
+  "texto": {
+    "type": "textbox",
+    "value": "TU TEXTO AQUÍ",
+    "text": "Texto dentro del anillo"
+  },
+  "rojo": {
+    "type": "color",
+    "value": "#e10600",
+    "text": "Color 1 (rojo)"
+  },
+  "amarillo": {
+    "type": "color",
+    "value": "#ffcc33",
+    "text": "Color 2 (amarillo)"
+  },
+  "verde": {
+    "type": "color",
+    "value": "#14a84b",
+    "text": "Color 3 (verde)"
+  },
+  "azul": {
+    "type": "color",
+    "value": "#1e6bff",
+    "text": "Color 4 (azul)"
+  },
+  "calendario": {
+    "type": "checkbox",
+    "value": true,
+    "text": "Mostrar calendario"
+  },
+  "hora": {
+    "type": "checkbox",
+    "value": true,
+    "text": "Mostrar hora"
+  },
+  "bateria": {
+    "type": "checkbox",
+    "value": true,
+    "text": "Mostrar batería"
+  }
+}

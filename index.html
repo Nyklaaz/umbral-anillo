@@ -1,0 +1,473 @@
+﻿<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Umbral</title>
+<style>
+  :root { --bg:#020308; --azul:#1e6bff; --rojo:#e10600; --txt:#dfe6f5; --tenue:#6b7a99; }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; overflow:hidden; background:var(--bg); color:var(--txt);
+    font-family:"Segoe UI Variable","Segoe UI",system-ui,sans-serif; user-select:none; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; }
+  /* Escritorio tipográfico: día gigante espaciado, fecha y hora, widgets mínimos */
+  .panel { position:fixed; left:6vw; top:50%; transform:translateY(-55%); text-align:center; }
+  .dia { font-size:6.2vw; font-weight:300; letter-spacing:.42em; margin-right:-.42em; line-height:1;
+    text-transform:uppercase; text-shadow:0 0 40px rgba(30,107,255,.25); }
+  /* Tamaños con mínimo y máximo (clamp) para que se lea igual en pantallas chicas y grandes */
+  .mes { margin-top:2.2vh; font-size:clamp(13px, 1vw, 20px); letter-spacing:.28em; margin-right:-.28em; text-transform:uppercase; }
+  /* Calendario del mes: lunes a domingo; domingos y feriados de Chile en rojo */
+  .cal { --celda:clamp(30px, 2.6vw, 52px); display:grid; grid-template-columns:repeat(7, var(--celda)); justify-content:center; row-gap:.6vh;
+    margin-top:2.4vh; font-size:clamp(12px, .78vw, 16px); font-weight:300; font-variant-numeric:tabular-nums; }
+  .cal span { height:var(--celda); display:flex; align-items:center; justify-content:center; border-radius:50%; color:rgba(223,230,245,.82); }
+  .cal .cab { height:auto; padding-bottom:.6vh; font-size:clamp(10px, .62vw, 13px); letter-spacing:.15em; color:var(--tenue); }
+  .cal .rojo { color:rgba(225,6,0,.85); }
+  .cal .pasado { opacity:.5; }
+  .cal .pasado.rojo { opacity:.65; }
+  .cal .hoy { color:#fff; font-weight:500; box-shadow:0 0 0 1px var(--azul), 0 0 14px rgba(30,107,255,.45); }
+  .cal .hoy.rojo { color:#ff3b33; }
+  .hora { margin-top:2.6vh; font-size:clamp(12px, .85vw, 17px); letter-spacing:.3em; color:#8593b3; }
+  .hora .baja { color:#ff3b33; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="panel">
+  <div class="dia" id="dia">—</div>
+  <div class="mes" id="mes"></div>
+  <div class="cal" id="cal"></div>
+  <div class="hora">- <span id="hora">--:--</span><span id="bat"></span> -</div>
+</div>
+
+<script id="frag" type="x-shader/x-fragment">
+precision mediump float;
+uniform vec2 res;
+uniform float t;
+uniform mat3 rot;        // giro del anillo (local -> mundo)
+uniform vec2 eje;        // dirección del eje menor de la elipse en pantalla
+uniform float aplaste;   // cuánto se aplasta la elipse (1 = de frente)
+uniform vec3 colA, colB; // par de colores del momento (se mezclan entre llamas)
+uniform sampler2D insc;  // inscripción: R = símbolos, G = texto
+uniform sampler2D pal;   // degradado del fuego: 8 tonos en fila, se repite
+
+const float PI = 3.14159265;
+const float RW = 0.5, TH = 0.022, HH = 0.085;   // anillo en el mundo
+const float D = 2.6, F = 1.17;                  // cámara
+const float SR = RW * F / D;                    // radio en pantalla
+const vec3 NEGRO = vec3(0.004, 0.006, 0.014);
+const vec3 HUMO  = vec3(0.018, 0.022, 0.04);
+
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x),
+             mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+float fbm(vec2 p) {
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) { v += a * noise(p); p = p * 2.07 + 1.3; a *= 0.5; }
+  return v;
+}
+
+// Distancia aproximada en pantalla al anillo proyectado (elipse)
+float distAro(vec2 p) {
+  float k = max(aplaste, 0.12);
+  vec2 ma = vec2(-eje.y, eje.x);
+  vec2 q = vec2(dot(p, ma), dot(p, eje) / k);
+  float f = length(q) - SR;
+  vec2 e = q / max(length(q), 1e-4);
+  return f / length(vec2(e.x, e.y / k));
+}
+
+// Fuego que sube por "gravedad". x = llama, y = calor, z = humo, w = mezcla de color
+// Degradado continuo: rojo, naranjo, amarillo, lima, verde, turquesa, azul, violeta y vuelta al rojo.
+// x avanza 1 por cada color principal; el filtrado lineal de la textura hace la mezcla.
+vec3 paletaSuave(float x) { return texture2D(pal, vec2(x / 4.0 + 0.0625, 0.5)).rgb; }
+
+vec4 fuego(vec2 uv, float d, float escala, float vel, float semilla) {
+  vec2 dir = uv / max(length(uv), 1e-4);
+  vec2 q = vec2(uv.x * escala * 1.7, uv.y * escala * 0.75 - t * vel) + semilla;
+  vec2 w = vec2(fbm(q + vec2(0.0, t * 0.2)), fbm(q + vec2(5.2, 1.3)));
+  float n = fbm(q + 1.4 * w);
+  float arriba = dir.y * 0.5 + 0.5;
+  float k = d > 0.0 ? mix(9.0, 2.4, arriba * arriba) : mix(16.0, 5.0, arriba);
+  float env = exp(-abs(d) * k * 2.0);
+  float fl = smoothstep(0.3, 0.95, n * env * 1.9);
+  float calor = fl * exp(-abs(d) * 14.0);
+  float humo = smoothstep(0.25, 0.7, n * exp(-abs(d) * k * 0.9)) * (1.0 - fl);
+  float mezcla = w.x * 0.6 + n * 0.4;   // el color sigue al ruido de las llamas
+  return vec4(fl, calor, humo, mezcla);
+}
+
+vec3 pintar(vec3 col, vec4 f, float fuerza) {
+  vec3 c = paletaSuave(t / 15.0 + (f.w - 0.5) * 4.0);   // varios colores a la vez, repartidos por lenguas
+  col = mix(col, HUMO, f.z * 0.6 * fuerza);
+  float borde = pow(f.x * (1.0 - f.x) * 4.0, 3.0);
+  col += (c * 0.13 * f.x * 1.3 + c * borde * 0.45 + mix(c, vec3(1.0), 0.55) * pow(f.y, 2.5) * 0.3) * fuerza;
+  return col;
+}
+
+float sdAro(vec3 p) {
+  vec2 q = vec2(length(p.xz) - RW, p.y);
+  vec2 dd = abs(q) - vec2(TH - 0.012, HH - 0.016);
+  return length(max(dd, 0.0)) + min(max(dd.x, dd.y), 0.0) - 0.016;
+}
+
+void main() {
+  vec2 base = (gl_FragCoord.xy - vec2(res.x * 0.6, res.y * 0.5)) / res.y;
+  float acerca = sin(t * 2.0 * PI / 20.0);
+  float pulso = pow(0.5 + 0.5 * sin(t * 0.785), 3.0);
+  vec2 uv = base / (1.0 + 0.06 * acerca);
+  float d = distAro(uv);
+
+  vec3 col = NEGRO;
+  col = pintar(col, fuego(uv * 1.08, distAro(uv * 1.08), 3.4, 0.35, 0.0), 0.55);
+
+  // ---- Anillo 3D por raymarching (solo dentro de la esfera que lo contiene) ----
+  vec3 ro = vec3(0.0, 0.0, -D), rd = normalize(vec3(uv, F));
+  vec3 rol = ro * rot, rdl = rd * rot;           // a coordenadas del anillo
+  float b = dot(rol, rdl), cc = dot(rol, rol) - pow(RW + TH + HH, 2.0);
+  float disc = b * b - cc;
+  if (disc > 0.0) {
+    float s = -b - sqrt(disc), hit = -1.0;
+    float dmin = 1e9, smin = s;
+    for (int i = 0; i < 56; i++) {
+      float h = sdAro(rol + rdl * s);
+      if (h < dmin) { dmin = h; smin = s; }
+      if (h < 0.0008) { hit = s; break; }
+      s += h * 0.9;
+      if (s > D + 1.0) break;
+    }
+    // Borde suave: cobertura según cuánto pasó el rayo del anillo (en píxeles)
+    float px = 1.6 * smin / (F * res.y);
+    float cob = hit > 0.0 ? 1.0 : 1.0 - smoothstep(0.0, px, dmin);
+    if (cob > 0.0) {
+      float sh = hit > 0.0 ? hit : smin;
+      vec3 pl = rol + rdl * sh;
+      vec2 e = vec2(0.0015, -0.0015);
+      vec3 nl = normalize(e.xyy * sdAro(pl + e.xyy) + e.yyx * sdAro(pl + e.yyx) +
+                          e.yxy * sdAro(pl + e.yxy) + e.xxx * sdAro(pl + e.xxx));
+      vec3 n = rot * nl, v = -rd;
+      vec3 cTono = colA;
+      float ndv = max(dot(n, v), 0.0);
+      float fres = 0.08 + 0.92 * pow(1.0 - ndv, 4.0);
+      // Reflejo del fuego: el entorno es oscuro abajo y con llamas arriba
+      vec3 rf = reflect(rd, n);
+      float mz = smoothstep(0.4, 0.6, 0.5 + 0.5 * sin(rf.x * 4.0 + t * 0.4));
+      vec3 entorno = mix(colA, colB, mz) * (0.08 + 0.9 * pow(max(rf.y, 0.0), 1.5)) + NEGRO;
+      // Dos luces: una cálida desde las llamas de arriba y un contraluz
+      vec3 L1 = normalize(vec3(0.2, 1.0, -0.3)), L2 = normalize(vec3(-0.6, -0.2, 0.8));
+      float dif = max(dot(n, L1), 0.0) * 0.6 + max(dot(n, L2), 0.0) * 0.25;
+      float esp1 = pow(max(dot(reflect(-L1, n), v), 0.0), 60.0);
+      float esp2 = pow(max(dot(reflect(-L2, n), v), 0.0), 24.0);
+      vec3 base = vec3(0.025, 0.028, 0.038);
+      vec3 cAro = base * (0.3 + dif) + entorno * fres * 0.9
+                + mix(cTono, vec3(1.0), 0.6) * esp1 * 0.9 + colB * esp2 * 0.35;
+      // Cara interior: más oscura (oclusión) y con la inscripción grabada que brilla
+      float radial = dot(nl.xz, normalize(pl.xz));
+      if (radial < -0.5) {
+        cAro *= 0.55;
+        float u = atan(pl.z, pl.x) / (2.0 * PI) + 0.5;
+        float vv = clamp(pl.y / HH * 0.5 + 0.5, 0.0, 1.0);
+        vec4 tx = texture2D(insc, vec2(u, 1.0 - vv));
+        vec4 tx2 = texture2D(insc, vec2(u + 0.0008, 1.0 - vv - 0.02));
+        float vivo = 0.75 + 0.25 * pulso;
+        cAro *= 1.0 - 0.5 * max(tx2.r, tx2.g);          // surco: sombra del grabado
+        cAro += cTono * tx.r * 1.5 * vivo + mix(cTono, vec3(1.0), 0.45) * tx.g * 2.4 * vivo;
+      }
+      col = mix(col, cAro, cob);
+    }
+  }
+
+  vec2 uvF = base / (1.0 + 0.11 * acerca);
+  col = pintar(col, fuego(uvF * 0.94, distAro(uvF * 0.94), 2.8, 0.6, 11.0), 0.5 + 0.2 * pulso);
+
+  // Brasas que vienen hacia la pantalla, con el color que viene
+  for (int i = 0; i < 18; i++) {
+    float fi = float(i);
+    float h = hash(vec2(fi, 3.7));
+    float vida = fract(t * (0.05 + 0.04 * h) + h * 7.0);
+    float ang = hash(vec2(fi, 9.1)) * 2.0 * PI;
+    float persp = 1.0 + vida * vida * 2.5;
+    vec2 pos = vec2(cos(ang), sin(ang)) * SR * (1.05 + vida * 0.35) * persp + vec2(0.0, vida * 0.12);
+    float tam = 0.002 + vida * vida * 0.009;
+    float brillo = sin(PI * vida) * (0.6 + 0.4 * sin(t * 5.0 + fi));
+    col += (h < 0.5 ? colA : colB) * brillo * exp(-length(base - pos) / tam) * 1.3;
+  }
+
+  col *= 1.0 - smoothstep(0.55, 1.1, length((gl_FragCoord.xy / res - 0.5) * vec2(1.4, 1.0)));
+  gl_FragColor = vec4(col, 1.0);
+}
+</script>
+
+<script>
+// ---- Inscripción: escritura antigua inventada + fecha, dibujada una vez ----
+function crearInscripcion(texto) {
+  const W = 2048, H = 128, cv = document.createElement('canvas');
+  cv.width = W; cv.height = H;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+  let semilla = 11;
+  const rnd = () => (semilla = (semilla * 16807) % 2147483647) / 2147483647;
+  g.strokeStyle = g.fillStyle = 'rgb(255,0,0)';
+  g.lineCap = 'round'; g.lineJoin = 'round';
+
+  // Bordes finos continuos (sin corte al dar la vuelta) con rombos cada tanto
+  g.lineWidth = 2;
+  for (const y of [14, 114]) { g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
+  for (let x = 32; x < W; x += 128) for (const y of [14, 114]) {
+    g.beginPath(); g.moveTo(x - 5, y); g.lineTo(x, y - 5); g.lineTo(x + 5, y); g.lineTo(x, y + 5); g.closePath(); g.fill();
+  }
+
+  // Piezas de una escritura inventada; cada símbolo combina 2 o 3 al azar
+  const piezas = [
+    (x, w) => { g.moveTo(x, 92); g.bezierCurveTo(x, 50, x + w * 0.2, 30, x + w * 0.5, 30); },            // tallo con curva
+    (x, w) => { g.moveTo(x, 70); g.arc(x + w / 2, 70, w / 2, Math.PI, 0, rnd() < 0.5); },                // cuenco
+    (x, w) => { g.moveTo(x + w, 34); g.quadraticCurveTo(x + w * 1.1, 92, x + w * 0.4, 86); },            // gancho
+    (x, w) => { g.moveTo(x - 2, 60); g.bezierCurveTo(x + w * 0.3, 48, x + w * 0.6, 74, x + w + 2, 60); }, // ola
+    (x, w) => { g.moveTo(x, 90); g.lineTo(x + w, 36); },                                                  // diagonal
+    (x, w) => { g.moveTo(x + w * 0.5, 30); g.lineTo(x + w * 0.5, 92); },                                  // vertical
+    (x, w) => { g.moveTo(x + w * 0.2, 92); g.arc(x + w * 0.5, 82, w * 0.3, Math.PI, 0); }                 // arco bajo
+  ];
+
+  // El hueco central crece con el texto; si no cabe, se achica la letra
+  const fuente = px => 'italic 600 ' + px + 'px "Palatino Linotype", Georgia, serif';
+  let px = 68; g.font = fuente(px);
+  const ancho = g.measureText(texto).width;
+  if (ancho > 1300) px = Math.floor(px * 1300 / ancho);
+  g.font = fuente(px);
+  const mitad = W / 2, hueco = texto ? Math.max(440, g.measureText(texto).width + 90) : 0;
+  const N = Math.round((W - hueco) / 30.9), paso = (W - hueco) / N;   // paso exacto: la escritura cierra sin corte
+  for (let k = 0; k < N; k++) {
+    const x = (mitad + hueco / 2 + k * paso + paso * 0.2) % W, w = paso * (0.5 + rnd() * 0.15);
+    g.lineWidth = 3.5 + rnd() * 1.5;
+    g.beginPath();
+    const usados = 2 + (rnd() < 0.4 ? 1 : 0);
+    for (let j = 0; j < usados; j++) piezas[Math.floor(rnd() * piezas.length)](x, w);
+    g.stroke();
+    const acento = rnd();                            // acentos arriba o abajo
+    g.beginPath();
+    if (acento < 0.3) { g.arc(x + w * 0.5, 24, 2.6, 0, 7); g.fill(); }
+    else if (acento < 0.5) { g.arc(x + w * 0.25, 102, 2.6, 0, 7); g.arc(x + w * 0.75, 102, 2.6, 0, 7); g.fill(); }
+    else if (acento < 0.65) { g.lineWidth = 2.5; g.moveTo(x + w * 0.2, 24); g.lineTo(x + w * 0.8, 20); g.stroke(); }
+  }
+
+  // Texto en verde (el shader lo hace brillar más)
+  g.fillStyle = 'rgb(0,255,0)';
+  g.font = fuente(px);
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(texto, mitad, H / 2 + 4);
+  return cv;
+}
+
+// ---- Fondo WebGL a resolución reducida y 24 fps ----
+// ?captura: sin panel, resolución completa y un instante fijo (para la imagen de arranque)
+const CAPTURA = location.search.includes("captura");
+if (CAPTURA) document.querySelector(".panel").style.display = "none";
+// 0.6 y 24 fps: Lively 2.2.1 no pausa el fondo con ventanas encima en este Windows, así que se abarata el dibujo
+const ESCALA = CAPTURA ? 1 : 0.6;
+const c = document.getElementById('c');
+const gl = c.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'low-power' });
+const vs = 'attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }';
+function sh(tipo, src) {
+  const s = gl.createShader(tipo); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs));
+gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, document.getElementById('frag').textContent));
+gl.linkProgram(prog); gl.useProgram(prog);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, 'p');
+gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+const U = n => gl.getUniformLocation(prog, n);
+const uRes = U('res'), uT = U('t'), uRot = U('rot'), uEje = U('eje'), uApl = U('aplaste'), uA = U('colA'), uB = U('colB');
+
+const tex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, tex);
+function inscribir(texto) {
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, crearInscripcion(texto));
+}
+inscribir('TU TEXTO AQUÍ');
+
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.uniform1i(U('insc'), 0);
+
+function medir() {
+  c.width = Math.round(innerWidth * ESCALA); c.height = Math.round(innerHeight * ESCALA);
+  gl.viewport(0, 0, c.width, c.height); gl.uniform2f(uRes, c.width, c.height);
+}
+addEventListener('resize', medir); medir();
+
+// Colores: cuatro principales (se cambian en Lively) y sus mezclas intermedias
+const BASE = { rojo:'#e10600', amarillo:'#ffcc33', verde:'#14a84b', azul:'#1e6bff' };
+const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
+const mezclar = (a, b, f) => a.map((v, i) => v + (b[i] - v) * f);
+// Mezcla intermedia sin perder brillo
+const medio = (a, b) => { const m = mezclar(a, b, 0.5), k = (Math.max(...a) + Math.max(...b)) / 2 / (Math.max(...m) || 1); return m.map(v => Math.min(1, v * k)); };
+let PALETA = [];
+const texPal = gl.createTexture();
+function pintarPaleta() {
+  const R = rgb(BASE.rojo), A = rgb(BASE.amarillo), V = rgb(BASE.verde), Z = rgb(BASE.azul);
+  PALETA = [R, medio(R, A), A, medio(A, V), V, medio(V, Z), Z, medio(Z, R)];
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texPal);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 8, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+    new Uint8Array(PALETA.flatMap(c => [...c.map(v => Math.round(v * 255)), 255])));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+gl.uniform1i(U('pal'), 1);
+pintarPaleta();
+// Color del anillo y brasas: el mismo degradado que usa el shader
+function colorEn(x) {
+  const y = x * 2, i = Math.floor(y), n = k => ((k % 8) + 8) % 8;
+  return mezclar(PALETA[n(i)], PALETA[n(i + 1)], y - i);
+}
+
+// Ajustes desde Lively (LivelyProperties.json)
+function livelyPropertyListener(nombre, valor) {
+  if (nombre === 'texto') inscribir(String(valor).trim().slice(0, 60));
+  else if (nombre in BASE && /^#[0-9a-f]{6}$/i.test(valor)) { BASE[nombre] = valor; pintarPaleta(); }
+  else if (nombre === 'calendario') { for (const id of ['dia', 'mes', 'cal']) document.getElementById(id).style.display = valor ? '' : 'none'; }
+  else if (nombre === 'hora') document.querySelector('.hora').style.display = valor ? '' : 'none';
+  else if (nombre === 'bateria') document.getElementById('bat').style.display = valor ? '' : 'none';
+}
+
+// Giro lento en los tres ejes (local -> mundo), columnas para GLSL
+function rotacion(t) {
+  const ax = 1.25 + t * 0.045, ay = 0.35 + t * 0.07, az = t * 0.028;
+  const [cx, sx, cy, sy, cz, sz] = [Math.cos(ax), Math.sin(ax), Math.cos(ay), Math.sin(ay), Math.cos(az), Math.sin(az)];
+  // M = Rz * Ry * Rx, filas
+  const m = [
+    [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+    [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+    [-sy,     cy * sx,                cy * cx]
+  ];
+  return m;
+}
+
+// Pausa real: Lively avisa con livelyWallpaperPlaybackChanged; también si la página se oculta
+let ultimo = 0, pausado = false, pedido = 0;
+function livelyWallpaperPlaybackChanged(data) {
+  pausado = !!JSON.parse(data).IsPaused;
+  if (!pausado && !pedido) pedido = requestAnimationFrame(cuadro);
+}
+document.addEventListener("visibilitychange", () => livelyWallpaperPlaybackChanged(JSON.stringify({ IsPaused: document.hidden })));
+function cuadro(ms) {
+  pedido = 0;
+  if (pausado) return;
+  pedido = requestAnimationFrame(cuadro);
+  if (ms - ultimo < 41) return;           // tope 24 fps
+  ultimo = ms;
+  const t = CAPTURA ? 4 : ms / 1000;
+  const m = rotacion(t);
+  gl.uniformMatrix3fv(uRot, false, [m[0][0], m[1][0], m[2][0], m[0][1], m[1][1], m[2][1], m[0][2], m[1][2], m[2][2]]);
+  const eje = [m[0][1], m[1][1], m[2][1]];         // eje del anillo en el mundo
+  const largo = Math.hypot(eje[0], eje[1]);
+  gl.uniform2f(uEje, largo > 1e-3 ? eje[0] / largo : 0, largo > 1e-3 ? eje[1] / largo : 1);
+  gl.uniform1f(uApl, Math.abs(eje[2]));
+  const fase = t / 15;
+  gl.uniform3fv(uA, colorEn(fase));
+  gl.uniform3fv(uB, colorEn(fase + 1));
+  gl.uniform1f(uT, t);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+pedido = requestAnimationFrame(cuadro);
+
+// ---- Feriados nacionales de Chile (se calculan para cualquier año) ----
+function pascua(a) {                       // domingo de Pascua (algoritmo de Meeus)
+  const b = a % 19, c = Math.floor(a / 100), d = a % 100, e = Math.floor(c / 4), f = c % 4;
+  const g = Math.floor((c + 8) / 25), h = Math.floor((c - g + 1) / 3);
+  const i = (19 * b + c - e - h + 15) % 30, k = Math.floor(d / 4), l = d % 4;
+  const m = (32 + 2 * f + 2 * k - i - l) % 7, n = Math.floor((b + 11 * i + 22 * m) / 451);
+  const mes = Math.floor((i + m - 7 * n + 114) / 31), dia = ((i + m - 7 * n + 114) % 31) + 1;
+  return new Date(a, mes - 1, dia);
+}
+// Solsticio de junio (Meeus, cap. 27; error < 1 min entre 2024 y 2030), pasado a hora de Chile (UTC-4 en invierno)
+function solsticio(a) {
+  const Y = (a - 2000) / 1000, rad = Math.PI / 180;
+  const jde = 2451716.56767 + 365241.62603 * Y + 0.00325 * Y * Y + 0.00888 * Y ** 3 - 0.00030 * Y ** 4;
+  const T = (jde - 2451545) / 36525, W = (35999.373 * T - 2.47) * rad;
+  const dl = 1 + 0.0334 * Math.cos(W) + 0.0007 * Math.cos(2 * W);
+  const A = [485,203,199,182,156,136,77,74,70,58,52,50,45,44,29,18,17,16,14,12,12,12,9,8];
+  const B = [324.96,337.23,342.08,27.85,73.14,171.52,222.54,296.72,243.58,119.81,297.17,21.02,247.54,325.15,60.93,155.12,288.79,198.04,199.76,95.39,287.11,320.81,227.73,15.45];
+  const C = [1934.136,32964.467,20.186,445267.112,45036.886,22518.443,65928.934,3034.906,9037.513,33718.147,150.678,2281.226,29929.562,31555.956,4443.417,67555.328,4562.452,62894.029,31436.921,14577.848,31931.756,34777.259,1222.114,16859.074];
+  let S = 0;
+  for (let i = 0; i < 24; i++) S += A[i] * Math.cos((B[i] + C[i] * T) * rad);
+  const utc = ((jde + 0.00001 * S / dl) - 2440587.5) * 86400000 - 70000;   // TT → UTC aprox.
+  const cl = new Date(utc - 4 * 3600000);
+  return new Date(a, cl.getUTCMonth(), cl.getUTCDate());
+}
+function feriados(a) {
+  const s = new Set(), f = (m, d) => s.add(m + '-' + d);
+  const fecha = d => f(d.getMonth() + 1, d.getDate());
+  const sumar = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+  // Ley 19.668: mar/mié/jue → lunes anterior; vie → lunes siguiente
+  const alLunes = (m, d) => { const x = new Date(a, m - 1, d), w = x.getDay();
+    return w >= 2 && w <= 4 ? sumar(x, 1 - w) : w === 5 ? sumar(x, 3) : x; };
+  [[1,1],[5,1],[5,21],[7,16],[8,15],[9,18],[9,19],[11,1],[12,8],[12,25]].forEach(([m, d]) => f(m, d));
+  const p = pascua(a); fecha(sumar(p, -2)); fecha(sumar(p, -1));            // Viernes y Sábado Santo
+  fecha(solsticio(a));                                                      // Pueblos Indígenas (solsticio)
+  fecha(alLunes(6, 29)); fecha(alLunes(10, 12));                            // San Pedro y San Pablo, Encuentro
+  const ev = new Date(a, 9, 31), w = ev.getDay();                           // Iglesias Evangélicas
+  fecha(w === 2 ? sumar(ev, -4) : w === 3 ? sumar(ev, 2) : ev);
+  if (new Date(a, 8, 18).getDay() === 2) f(9, 17);                          // Fiestas Patrias extendidas
+  if (new Date(a, 8, 19).getDay() === 4) f(9, 20);
+  return s;
+}
+
+// ---- Calendario del mes (se rehace solo cuando cambia el día) ----
+const fmtMes = new Intl.DateTimeFormat('es-CL', { month:'long' });
+let diaPintado = '';
+function calendario(hoy) {
+  const a = hoy.getFullYear(), m = hoy.getMonth(), fer = feriados(a);
+  document.getElementById('mes').textContent = fmtMes.format(hoy) + ' · ' + a;
+  let html = ['L','M','M','J','V','S','D'].map(x => '<span class="cab">' + x + '</span>').join('');
+  const vacios = (new Date(a, m, 1).getDay() + 6) % 7, total = new Date(a, m + 1, 0).getDate();
+  for (let i = 0; i < vacios; i++) html += '<span></span>';
+  for (let d = 1; d <= total; d++) {
+    const cl = [];
+    if (new Date(a, m, d).getDay() === 0 || fer.has((m + 1) + '-' + d)) cl.push('rojo');
+    if (d < hoy.getDate()) cl.push('pasado');
+    if (d === hoy.getDate()) cl.push('hoy');
+    html += '<span class="' + cl.join(' ') + '">' + d + '</span>';
+  }
+  document.getElementById('cal').innerHTML = html;
+}
+
+// ---- Hora y día ----
+const fmtH = new Intl.DateTimeFormat('es-CL', { hour:'2-digit', minute:'2-digit', hour12:false });
+const fmtD = new Intl.DateTimeFormat('es-CL', { weekday:'long' });
+function reloj() {
+  const d = new Date(), clave = d.toDateString();
+  if (clave !== diaPintado) {
+    diaPintado = clave;
+    const dia = document.getElementById('dia'), nombre = fmtD.format(d);
+    dia.textContent = nombre;
+    // Más de 7 letras (MIÉRCOLES) achica la letra para ocupar lo mismo que VIERNES y no tocar el anillo
+    dia.style.fontSize = (nombre.length > 7 ? 6.2 * 6.4 / nombre.length : 6.2).toFixed(2) + 'vw';
+    calendario(d);
+  }
+  document.getElementById('hora').textContent = fmtH.format(d);
+}
+reloj(); setInterval(reloj, 1000);
+
+// ---- Batería: porcentaje junto a la hora (si no hay dato, no se muestra nada) ----
+if (navigator.getBattery) navigator.getBattery().then(b => {
+  const el = document.getElementById('bat');
+  const pintar = () => {
+    const pct = Math.round(b.level * 100);
+    el.textContent = ' · ' + (b.charging ? '⚡ ' : '') + pct + ' %';
+    el.className = !b.charging && pct <= 20 ? 'baja' : '';
+  };
+  b.addEventListener('levelchange', pintar); b.addEventListener('chargingchange', pintar); pintar();
+}).catch(() => {});
+</script>
+</body>
+</html>
